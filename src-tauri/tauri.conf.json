@@ -51,7 +51,24 @@
     "windows": {
       "digestAlgorithm": "sha256",
       "timestampUrl": "http://timestamp.acs.microsoft.com",
-      "signCommand": "trusted-signing-cli -e https://eus.codesigning.azure.net -a dodopayments -c dodo-public-trust %1",
+      "signCommand": {
+        "cmd": "signtool",
+        "args": [
+          "sign",
+          "/v",
+          "/fd",
+          "SHA256",
+          "/tr",
+          "http://timestamp.acs.microsoft.com",
+          "/td",
+          "SHA256",
+          "/dlib",
+          "artifact-signing\\client\\bin\\x64\\Azure.CodeSigning.Dlib.dll",
+          "/dmdf",
+          "artifact-signing\\metadata.json",
+          "%1"
+        ]
+      },
       "webviewInstallMode": {
         "type": "embedBootstrapper",
         "silent": true
