@@ -90,7 +90,7 @@ If the private key is compromised, full rotation is not possible without forcing
 
 ## Code Signing
 
-Signing steps are already in `build.yml` and activate automatically when the corresponding secrets are set. Without secrets, the build still succeeds — just unsigned.
+Signing steps are already in `build.yml`. macOS signing activates when its secrets are set; without them, the build still succeeds, just unsigned. A Windows release build fails if it cannot sign.
 
 ### macOS
 
@@ -116,54 +116,68 @@ Requires an [Apple Developer Program](https://developer.apple.com/programs) memb
 
 ### Windows
 
-Uses [**Azure Artifact Signing**](https://learn.microsoft.com/en-us/azure/trusted-signing/) (formerly Trusted Signing) — Microsoft's managed code signing service. No `.pfx` file, no physical HSM, no certificate renewal. Signing keys live in Azure; CI authenticates via OIDC (no long-lived secrets in GitHub).
+Uses [**Microsoft Artifact Signing**](https://learn.microsoft.com/en-us/azure/artifact-signing/) (formerly Trusted Signing), Microsoft's managed code signing service. The signing keys stay in Azure and each certificate lives for 3 days, so there is no `.pfx` file to store or renew. The timestamp keeps a signature valid after its certificate expires.
 
-#### One-time Azure setup
+#### Azure setup
 
-1. **Identity validation** — request via [Azure Portal → Trusted Signing → Identity validations](https://portal.azure.com). Takes ~3 business days. One validation is reusable across all accounts in the subscription.
-2. **Register the resource provider**:
-   ```bash
-   az provider register --namespace Microsoft.CodeSigning
-   ```
-3. **Create a Trusted Signing Account** in East US (endpoint: `https://eus.codesigning.azure.net`).
-4. **Create a Certificate Profile** of type `PublicTrust` on that account. Note the exact names of the account and profile.
-5. **Plug the names into `src-tauri/tauri.conf.json`** → `bundle.windows.signCommand` (replace `<ARTIFACT_SIGNING_ACCOUNT_NAME>` and `<CERTIFICATE_PROFILE_NAME>`).
+| Resource | Value |
+|--------|-------|
+| Subscription | `601b3bf0-0162-4ae0-b7a7-e48c12cd206f` |
+| Tenant | `278d39c7-7696-4969-a592-999c97739ca6` |
+| Artifact Signing account | `dodo-code-signing` (East US, `https://eus.codesigning.azure.net`) |
+| Certificate profile | `dodo-public-trust` (Public Trust) |
+| Certificate subject | `CN=Dodo Payments Inc, O=Dodo Payments Inc, L=Dover, S=Delaware, C=US` |
+| App registration | `github-dodo-desktop-signing` (client ID `c4ee5580-2bce-480c-a4c5-ab3b9026a943`) |
 
-#### CI authentication (OIDC, no secrets)
+The endpoint, account and profile are in `src-tauri/artifact-signing/metadata.json`. To rebuild the account, follow Microsoft's [quickstart](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart) and update that file. Identity validation can take several business days.
 
-1. Create a Microsoft Entra **App Registration** (Azure Portal → Microsoft Entra ID → App registrations → New).
-2. On that app, add a **Federated Credential** scoped to this repo:
-   - Issuer: `https://token.actions.githubusercontent.com`
-   - Subject: `repo:dodopayments/dodo-desktop:ref:refs/heads/main` — and add another for `repo:dodopayments/dodo-desktop:ref:refs/tags/v*` so tag-triggered builds authenticate.
-   - Audience: `api://AzureADTokenExchange`
-3. **Assign RBAC** (critical — Owner/Contributor alone is *not* enough):
+#### CI authentication (OIDC only)
+
+CI signs in as the app registration with a GitHub OIDC token. There is no client secret; do not add one. The app registration needs:
+
+1. **Federated credentials** with issuer `https://token.actions.githubusercontent.com` and audience `api://AzureADTokenExchange`:
+   - Subject `repo:dodopayments/dodo-desktop:ref:refs/heads/main`, for manual builds from `main`.
+   - A claims-matching expression for `repo:dodopayments/dodo-desktop:ref:refs/tags/v*`, for releases. A plain subject does not support wildcards.
+2. **The signer role** on the signing account. Owner or Contributor is not enough:
    ```bash
    az role assignment create \
-     --assignee <app-client-id> \
-     --role "Trusted Signing Certificate Profile Signer" \
-     --scope "/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.CodeSigning/codeSigningAccounts/<account-name>"
+     --assignee c4ee5580-2bce-480c-a4c5-ab3b9026a943 \
+     --role "Artifact Signing Certificate Profile Signer" \
+     --scope "/subscriptions/601b3bf0-0162-4ae0-b7a7-e48c12cd206f/resourceGroups/<rg>/providers/Microsoft.CodeSigning/codeSigningAccounts/dodo-code-signing"
    ```
-   > Azure Portal may show this role as **"Artifact Signing Certificate Profile Signer"** — same role, renamed.
 
-#### GitHub repository variables (not secrets — these are not sensitive)
-
-Set under **Settings → Secrets and variables → Actions → Variables**:
+Set these under **Settings → Secrets and variables → Actions → Variables** (they are not sensitive):
 
 | Variable | Value |
 |--------|-------|
-| `AZURE_CLIENT_ID` | App registration's Application (client) ID |
-| `AZURE_TENANT_ID` | Microsoft Entra tenant ID |
-| `AZURE_SUBSCRIPTION_ID` | Subscription ID holding the signing account |
+| `AZURE_CLIENT_ID` | Client ID of the app registration |
+| `AZURE_TENANT_ID` | Tenant ID |
+| `AZURE_SUBSCRIPTION_ID` | Subscription ID |
 
-CI auto-skips signing when `AZURE_CLIENT_ID` is unset — the Windows build still succeeds, just unsigned (useful for forks and PR builds).
+#### How CI signs
+
+1. `azure/login` signs in to Azure CLI.
+2. CI requests the signing access token right away. The GitHub OIDC token expires within minutes, and Azure CLI cannot get a new access token after that. The cached one lasts about an hour, so signing must finish within that time.
+3. CI installs a pinned version of Microsoft's [Artifact Signing client](https://www.nuget.org/packages/Microsoft.ArtifactSigning.Client). To update it, change `CLIENT_VERSION` and `CLIENT_SHA256` in `build.yml`.
+4. Tauri runs `bundle.windows.signCommand` from `tauri.conf.json` on every binary and installer: `signtool` with the client library and the Azure CLI session.
+5. CI checks that the `.exe` and `.msi` installers have a valid, timestamped signature from Dodo Payments Inc.
+
+If the Azure login fails:
+
+- On a `v*` tag in this repo, the Windows job fails. macOS and Linux can still upload to the draft release, so never publish a draft from a failed run.
+- On a manual build of a branch, or in a fork, CI logs a warning and builds unsigned installers.
+
+Azure only trusts runs from `main` and `v*` tags, so a pull request cannot test signing. After you merge a change to the signing setup, run **Build & Release** manually from `main` and wait for **Verify Windows signatures** to pass before you push a tag. Then delete the draft release it created.
+
+To build on your own Windows machine without signing, run `pnpm build --no-sign`.
 
 #### Verifying a signed build
 
 ```powershell
-signtool verify /v /pa ".\Dodo Payments_x.y.z_x64-setup.exe"
+Get-AuthenticodeSignature ".\Dodo Payments_x.y.z_x64-setup.exe" | Format-List Status, SignerCertificate, TimeStamperCertificate
 ```
 
-Should show the Microsoft ID Verified CS EOC CA chain and "Successfully verified".
+`Status` should be `Valid`, the subject should contain `O=Dodo Payments Inc`, and the issuer should start with `CN=Microsoft ID Verified`. Microsoft changes the issuing CA and the certificate often, so do not compare thumbprints.
 
 > `TAURI_SIGNING_PRIVATE_KEY` is for the **updater plugin** only — not code signing.
 >
@@ -176,7 +190,7 @@ Should show the Microsoft ID Verified CS EOC CA chain and "Successfully verified
 - [ ] Bump version in `package.json`, `tauri.conf.json`, `Cargo.toml`
 - [ ] Test locally: app loads, tray, menus, offline page
 - [ ] `git tag v1.0.0 && git push origin main --tags`
-- [ ] CI completes → edit the GitHub Release draft
+- [ ] CI completes with every job green → edit the GitHub Release draft
 - [ ] Verify `latest.json` is present in the draft's assets (indicates updater signing worked)
 - [ ] Publish — this makes the release visible to `/releases/latest/`, triggering auto-update for all existing installs. **Do not publish if the release is broken.**
 

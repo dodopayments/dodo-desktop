@@ -34,6 +34,7 @@ Thank you for your interest in contributing. This document explains how to set u
 └── src-tauri/
     ├── Cargo.toml                 # Rust dependencies
     ├── tauri.conf.json            # Tauri config (bundle, windows, updater, plugins)
+    ├── artifact-signing/          # Windows signing account and profile
     ├── capabilities/default.json  # Webview permissions
     ├── icons/                     # Generated platform icons
     ├── app-icon.png               # Source icon (replace this)

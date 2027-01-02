@@ -87,20 +87,50 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      # Signing unavailable (creds unset, subscription/RBAC missing, or service
-      # down): strip signCommand so Tauri still produces UNSIGNED installers
-      # instead of failing the release. Signing resumes when Azure login works.
-      - name: Disable Windows signing when unavailable
+      # Signing unavailable (vars unset, federated login refused, or service
+      # down). A release must never ship unsigned, so a v* tag build fails here.
+      # Manual builds and forks strip signCommand and get UNSIGNED installers.
+      - name: Fail a release or disable signing when Azure login is unavailable
         if: runner.os == 'Windows' && steps.azure_login.outcome != 'success'
         shell: bash
+        env:
+          LOGIN_OUTCOME: ${{ steps.azure_login.outcome }}
         run: |
-          echo "::warning::Azure signing unavailable (login outcome: ${{ steps.azure_login.outcome }}). Building UNSIGNED Windows installers."
+          if [[ "$GITHUB_REPOSITORY" == "dodopayments/dodo-desktop" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "::error::Azure signing unavailable (login outcome: $LOGIN_OUTCOME). Refusing to release UNSIGNED Windows installers."
+            exit 1
+          fi
+          echo "::warning::Azure signing unavailable (login outcome: $LOGIN_OUTCOME). Building UNSIGNED Windows installers."
           jq 'del(.bundle.windows.signCommand)' src-tauri/tauri.conf.json > tauri.conf.tmp.json
           mv tauri.conf.tmp.json src-tauri/tauri.conf.json
 
-      - name: Install trusted-signing-cli
+      # GitHub's OIDC token expires about 5 minutes after the login, before the
+      # Rust build finishes, and Azure CLI cannot renew it. Requesting the signing
+      # token now caches it for about an hour, so signtool can still use it.
+      # https://github.com/Azure/login/issues/372#issuecomment-2056289617
+      - name: Cache the Artifact Signing access token
         if: runner.os == 'Windows' && steps.azure_login.outcome == 'success'
-        run: cargo install trusted-signing-cli --locked
+        shell: bash
+        run: az account get-access-token --scope https://codesigning.azure.net/.default --output none
+
+      - name: Install Artifact Signing client
+        if: runner.os == 'Windows' && steps.azure_login.outcome == 'success'
+        shell: pwsh
+        env:
+          CLIENT_VERSION: 1.0.151
+          CLIENT_SHA256: 35375a4bc4e1102da729fc3d8d9925f774c3baae6b8b7ff6398d948ca9ab0d8a
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'artifact-signing-client.nupkg'
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$env:CLIENT_VERSION/microsoft.artifactsigning.client.$env:CLIENT_VERSION.nupkg" -OutFile $package
+          $hash = (Get-FileHash $package -Algorithm SHA256).Hash
+          if ($hash -ne $env:CLIENT_SHA256) { throw "Artifact Signing client $env:CLIENT_VERSION has SHA-256 $hash, expected $env:CLIENT_SHA256" }
+          [IO.Compression.ZipFile]::ExtractToDirectory($package, "$env:GITHUB_WORKSPACE/src-tauri/artifact-signing/client")
+
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/10.*/x64/signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } |
+            Select-Object -Last 1
+          if (-not $signtool) { throw 'No x64 signtool.exe in the installed Windows SDKs' }
+          $signtool.DirectoryName >> $env:GITHUB_PATH
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # action-v0.6.2
@@ -114,9 +144,6 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Dodo Payments ${{ github.ref_name }}'
@@ -125,3 +152,28 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
           updaterJsonPreferNsis: true
+
+      - name: Verify Windows signatures
+        if: runner.os == 'Windows' && steps.azure_login.outcome == 'success'
+        shell: pwsh
+        run: |
+          $installers = foreach ($pattern in 'nsis/*-setup.exe', 'msi/*.msi') {
+            $found = Get-ChildItem "src-tauri/target/release/bundle/$pattern"
+            if (-not $found) { throw "No installer matches bundle/$pattern" }
+            $found
+          }
+          foreach ($installer in $installers) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+            $signer = $signature.SignerCertificate
+            Write-Host "$($installer.Name): $($signature.Status)"
+            Write-Host "  Subject:     $($signer.Subject)"
+            Write-Host "  Issuer:      $($signer.Issuer)"
+            Write-Host "  Thumbprint:  $($signer.Thumbprint)"
+            Write-Host "  Timestamped: $($signature.TimeStamperCertificate.Subject)"
+
+            if ($signature.Status -ne 'Valid') { throw "$($installer.Name): $($signature.StatusMessage)" }
+            if ($signer.Subject -notmatch '(^|, )O=Dodo Payments Inc(,|$)') { throw "$($installer.Name): unexpected signer" }
+            if ($signer.Issuer -notmatch '^CN=Microsoft ID Verified ') { throw "$($installer.Name): unexpected issuer" }
+            # The signing certificate lives for 3 days; the timestamp keeps the signature valid after that.
+            if (-not $signature.TimeStamperCertificate) { throw "$($installer.Name): no timestamp" }
+          }

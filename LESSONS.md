@@ -8,3 +8,5 @@ Name functions, not file paths. Leave out what AGENTS.md, a test or a lint rule 
 No customers, people, record IDs or secrets.
 In a public repo, also no incidents, internal hostnames, private links or unfixed weaknesses.
 -->
+
+- Fail a `v*` tag build when Windows signing is unavailable, and check the built installers with `Get-AuthenticodeSignature`. The unsigned fallback only logged a warning, so unsigned installers were released from green builds. (#28)
