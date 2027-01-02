@@ -43,7 +43,7 @@ Grab the latest installer for your platform from the [Releases page](https://git
 | Linux (Debian/Ubuntu) | `Dodo.Payments_<version>_amd64.deb` |
 | Linux (Fedora/RHEL) | `Dodo.Payments-<version>-1.x86_64.rpm` |
 
-macOS builds are signed with Apple's Developer ID and notarized — no Gatekeeper warning. Windows builds are currently unsigned; you'll see a SmartScreen prompt on first install (click **More info → Run anyway**).
+macOS builds are signed with Apple's Developer ID and notarized — no Gatekeeper warning. Windows installers released after v0.4.0 are signed by Dodo Payments Inc with [Microsoft Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/); v0.4.0 and earlier are unsigned. SmartScreen reputation still builds up over time, so you may see a prompt on first install (click **More info → Run anyway**).
 
 ## Features
 
@@ -125,7 +125,7 @@ git tag vX.Y.Z
 git push origin main --tags
 ```
 
-Pushing a `v*` tag triggers [`.github/workflows/build.yml`](.github/workflows/build.yml), which builds all platforms, signs + notarizes the macOS artifacts, and creates a draft GitHub Release. See [RELEASING.md](RELEASING.md) for the full process including signing key setup and rotation.
+Pushing a `v*` tag triggers [`.github/workflows/build.yml`](.github/workflows/build.yml), which builds all platforms, signs + notarizes the macOS artifacts, signs the Windows installers, and creates a draft GitHub Release. See [RELEASING.md](RELEASING.md) for the full process including signing key setup and rotation.
 
 ## Project Structure
 
@@ -142,6 +142,7 @@ Pushing a `v*` tag triggers [`.github/workflows/build.yml`](.github/workflows/bu
 └── src-tauri/
     ├── Cargo.toml                 # Rust dependencies
     ├── tauri.conf.json            # Tauri configuration (bundle, updater, plugins)
+    ├── artifact-signing/          # Windows signing account and profile
     ├── capabilities/default.json  # Webview permissions
     ├── icons/                     # Generated platform icons
     ├── app-icon.png               # Source icon (replace this)
