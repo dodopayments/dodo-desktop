@@ -167,6 +167,8 @@ If the Azure login fails:
 - On a `v*` tag in this repo, the Windows job fails. macOS and Linux can still upload to the draft release, so never publish a draft from a failed run.
 - On a manual build of a branch, or in a fork, CI logs a warning and builds unsigned installers.
 
+Azure only trusts runs from `main` and `v*` tags, so a pull request cannot test signing. After you merge a change to the signing setup, run **Build & Release** manually from `main` and wait for **Verify Windows signatures** to pass before you push a tag. Then delete the draft release it created.
+
 To build on your own Windows machine without signing, run `pnpm build --no-sign`.
 
 #### Verifying a signed build
